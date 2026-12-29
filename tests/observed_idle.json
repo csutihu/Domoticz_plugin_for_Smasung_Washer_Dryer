@@ -1,0 +1,66 @@
+{
+  "washer": {
+    "/power/vs/0": {
+      "x.com.samsung.da.power": "Off"
+    },
+    "/power/0": {
+      "value": false
+    },
+    "/operational/state/vs/0": {
+      "x.com.samsung.da.state": "Ready",
+      "x.com.samsung.da.remainingTime": "02:36:00",
+      "x.com.samsung.da.progress": "None",
+      "x.com.samsung.da.supportedProgress": [
+        "None",
+        "Weightsensing",
+        "Wash",
+        "Rinse",
+        "Spin",
+        "Finish"
+      ]
+    },
+    "/operational/state/0": {
+      "currentMachineState": "idle",
+      "jobStates": [
+        "None",
+        "Weightsensing",
+        "Wash",
+        "Rinse",
+        "Spin",
+        "Finish"
+      ],
+      "currentJobState": "None",
+      "remainingTime": "02:36:00"
+    }
+  },
+  "dryer": {
+    "/power/vs/0": {
+      "x.com.samsung.da.power": "Off"
+    },
+    "/power/0": {
+      "value": false
+    },
+    "/operational/state/vs/0": {
+      "x.com.samsung.da.state": "Ready",
+      "x.com.samsung.da.remainingTime": "03:40:00",
+      "x.com.samsung.da.progress": "None",
+      "x.com.samsung.da.supportedProgress": [
+        "None",
+        "Drying",
+        "Cooling",
+        "Finish"
+      ]
+    },
+    "/operational/state/0": {
+      "currentMachineState": "idle",
+      "jobStates": [
+        "None",
+        "Drying",
+        "Cooling",
+        "Finish"
+      ],
+      "currentJobState": "None",
+      "remainingTime": "03:40:00"
+    }
+  }
+}

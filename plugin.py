@@ -1,371 +1,305 @@
 """
-<plugin key="SmartThingsWasherDryer" name="Samsung SmartThings Washer/Dryer" author="csutihu" version="4.1" wikilink="https://github.com/csutihu/Domoticz_plugin_for_Smasung_Washer_Dryer">
+<plugin key="SmartThingsWasherDryer" name="Samsung SmartThings Washer/Dryer Local" author="csutihu" version="5.0.4" wikilink="https://github.com/csutihu/Domoticz_plugin_for_Smasung_Washer_Dryer">
     <description>
-        <h2>Samsung SmartThings Washer/Dryer</h2>
-        <p>Retrieves and displays the status (ON/OFF, cycle/job state, remaining time) of Samsung appliances via the SmartThings API.</p>
-        <p>Authentication is handled via SmartThings OAuth 2.0 (see token_manager.py). This plugin uses the <b>/status</b> endpoint.</p>
-
+        <h2>Samsung SmartThings Washer/Dryer Local (beta 4)</h2>
+        <p>Read-only monitoring of compatible Samsung appliances over local CoAP/DTLS using smartthings-local. No SmartThings Cloud API, OAuth or MQTT required at runtime.</p>
         <h3>Operating modes</h3>
         <ul>
-            <li><b>Washer only:</b> fill <b>Washer Device ID</b> (Mode4), leave <b>Dryer Device ID</b> (Mode6) empty.</li>
-            <li><b>Dryer only:</b> fill <b>Dryer Device ID</b> (Mode6), leave <b>Washer Device ID</b> (Mode4) empty.</li>
-            <li><b>Washer + Dryer:</b> fill both IDs.</li>
+            <li>Washer only: enter the washer IP; leave dryer empty.</li>
+            <li>Dryer only: enter the dryer IP; leave washer empty.</li>
+            <li>Both: enter both IP addresses.</li>
         </ul>
-        <p>If a Device ID field is empty (or set to "None"), that appliance is <b>disabled</b> and will not be queried.</p>
-
-        <p><b>Washer:</b></p>
-        <ul>
-            <li>Power (ON/OFF): components.main.switch.switch.value</li>
-            <li>Cycle: components.main.samsungce.washerOperatingState.washerJobState.value</li>
-            <li>Remaining time (min): components.main.samsungce.washerOperatingState.remainingTime.value</li>
-        </ul>
-
-        <p><b>Dryer:</b></p>
-        <ul>
-            <li>Power (ON/OFF): components.main.switch.switch.value</li>
-            <li>Cycle: components.main.samsungce.dryerOperatingState.dryerJobState.value</li>
-            <li>Remaining time (min): components.main.samsungce.dryerOperatingState.remainingTime.value</li>
-        </ul>
-
-        <p><b>Token file:</b> Place <code>st_tokens.json</code> into the plugin folder (see README in repository).</p>
+        <p>Use a private IPv4 address, optionally followed by :DTLS port. Empty or None disables that appliance. See README.txt for certificate setup and compatibility testing.</p>
+        <p>The existing ON/OFF, cycle and remaining time devices are preserved when upgrading the existing hardware in place.</p>
+        <p>One shared ON and OFF interval setting, applied independently to each appliance. A persistent DTLS session reduces handshakes. Pull uses scheduled GETs; Hybrid adds OBSERVE with periodic GET fallback. A failed read retains the last valid values; contradictory active-machine/idle-job states are retried up to three times.</p>
     </description>
     <params>
-        <param field="Address" label="SmartThings API URL" width="300px" required="true" default="https://api.smartthings.com"/>
-        <param field="Port" label="Debug (0 = off, 1 = on)" width="40px" required="true" default="0"/>
+        <param field="Mode4" label="Washer local IP[:port] (optional)" width="300px" required="false"/>
+        <param field="Mode6" label="Dryer local IP[:port] (optional)" width="300px" required="false"/>
         <param field="Mode1" label="ON State Polling Interval (sec)" width="60px" required="true" default="60"/>
         <param field="Mode5" label="OFF State Polling Interval (sec)" width="60px" required="true" default="600"/>
-        <param field="Mode2" label="SmartThings Client ID" width="300px" required="true"/>
-        <param field="Mode3" label="SmartThings Client Secret" width="300px" required="true" password="true"/>
-        <param field="Mode4" label="Washer Device ID (SmartThings) - optional" width="300px" required="false"/>
-        <param field="Mode6" label="Dryer Device ID (SmartThings) - optional" width="300px" required="false"/>
+        <param field="Mode2" label="Update mode" width="220px">
+            <options>
+                <option label="Pull only (default)" value="pull" default="true"/>
+                <option label="Hybrid (push + pull, recommended)" value="hybrid"/>
+            </options>
+        </param>
+        <param field="Port" label="Debug (0 = off, 1 = on)" width="40px" required="true" default="0"/>
     </params>
 </plugin>
 """
 
-import os
+import ipaddress
 import json
-import urllib.request
+import os
+import subprocess
+import time
+from pathlib import Path
+
 import Domoticz
 
-from token_manager import TokenManager
+# Preserve v4.1 Units, DeviceIDs, names, types and texts for existing automations.
+DEVICES = {
+    "washer": ((1, "WM_Power", "Washer Status (ON/OFF)"),
+               (2, "WM_JobState", "Washing Cycle"),
+               (3, "WM_Remaining", "Washer Remaining Time (min)")),
+    "dryer": ((4, "DR_Power", "Dryer Status (ON/OFF)"),
+              (5, "DR_JobState", "Drying Cycle"),
+              (6, "DR_Remaining", "Dryer Remaining Time (min)")),
+}
+IDLE = {"washer": "No active wash", "dryer": "No active dry"}
+HEARTBEAT = 5
+WORKER_TIMEOUT = 90
+RESTART_DELAY = 30
+MAX_BUFFER = 65536
 
-# Domoticz DeviceID constants
-WM_STATUS_ID = "WM_Power"
-WM_JOBSTATE_ID = "WM_JobState"
-WM_REMAINING_ID = "WM_Remaining"
 
-DR_STATUS_ID = "DR_Power"
-DR_JOBSTATE_ID = "DR_JobState"
-DR_REMAINING_ID = "DR_Remaining"
+def normalize_endpoint(text):
+    text = (text or "").strip()
+    if not text or text.lower() == "none":
+        return ""
+    # Fail closed on old SmartThings UUIDs instead of using them as hostnames.
+    host, sep, port_text = text.partition(":")
+    addr = ipaddress.IPv4Address(host)
+    if not (addr.is_private and not addr.is_loopback and not addr.is_unspecified
+            and not addr.is_link_local and not addr.is_reserved):
+        raise ValueError("Only private IPv4 addresses are accepted")
+    if sep and not 1 <= int(port_text) <= 65535:
+        raise ValueError("Invalid UDP port")
+    return text
+
+
+def interval(value, default):
+    try:
+        return max(60, int(value))
+    except (TypeError, ValueError):
+        return default
 
 
 class SmartThingsWMPlugin:
     def __init__(self):
-        self.base_url = ""
-        self.device_id = ""         # washer deviceId
-        self.dryer_device_id = ""   # dryer deviceId
-        self.client_id = ""
-        self.client_secret = ""
-        self.token_manager = None
-
+        self.endpoints = {}
+        self.workers = {}
+        self.ready = False
+        self.restart_due = {}
+        self.last_diagnostics = {}
+        self.mode = "pull"
+        self.debug = False
         self.poll_on_sec = 60
         self.poll_off_sec = 600
-        self.heartbeat_seconds = 60
-        self.counter_seconds = 0
-        self.debug = False
+        self.root = Path(__file__).resolve().parent
+        self.python = Path("/usr/bin/python3")
+        self.pythonlibs = self.root / "pythonlibs"
+        self.worker = self.root / "local_monitor.py"
 
-    # ---------- Helpers ----------
-    def _get_device_idx(self, device_id):
-        for idx in Devices:
+    def _find(self, device_id):
+        return next((unit for unit in Devices if Devices[unit].DeviceID == device_id), None)
+
+    def _create_devices(self, kind):
+        for index, (unit, ident, name) in enumerate(DEVICES[kind]):
+            if self._find(ident) is not None:
+                continue
+            if unit in Devices:
+                raise ValueError("Unit %d is already occupied by another device" % unit)
+            params = dict(Unit=unit, Name=name, DeviceID=ident)
+            if index == 0:
+                params.update(Type=244, Subtype=73, Switchtype=0)
+            else:
+                params["TypeName"] = "Text"
+            Domoticz.Device(**params).Create()
+
+    def onStart(self):
+        self.ready = False
+        self.endpoints = {}
+        self.restart_due = {}
+        self.last_diagnostics = {}
+        mode = str(Parameters.get("Mode2", "pull")).strip().lower()
+        # v5.0.3 briefly offered push-only; migrate any saved selection safely.
+        if mode == "push":
+            Domoticz.Log("Former Push-only mode is no longer available; using Hybrid. Select Hybrid and save the hardware configuration.")
+            mode = "hybrid"
+        self.mode = mode if mode in ("pull", "hybrid") else "pull"
+        self.debug = Parameters.get("Port", "0") == "1"
+        Domoticz.Debugging(1 if self.debug else 0)
+        self.poll_on_sec = interval(Parameters.get("Mode1"), 60)
+        self.poll_off_sec = interval(Parameters.get("Mode5"), 600)
+        for kind, field in (("washer", "Mode4"), ("dryer", "Mode6")):
             try:
-                if Devices[idx].DeviceID == device_id:
-                    return idx
-            except Exception:
-                pass
-        return -1
+                ep = normalize_endpoint(Parameters.get(field, ""))
+                if ep:
+                    self.endpoints[kind] = ep
+            except (ValueError, TypeError):
+                Domoticz.Error("[%s] Invalid local IPv4[:port] in %s. Replace any old cloud Device ID." % (kind, field))
+        if not self.endpoints:
+            Domoticz.Log("No local appliance configured; polling disabled.")
+            return
+        if len(self.endpoints) == 2 and len({v.split(":")[0] for v in self.endpoints.values()}) != 2:
+            Domoticz.Error("Washer and dryer must be two separate physical appliances.")
+            return
+        if not self.python.is_file() or not os.access(self.python, os.X_OK) or not self.worker.is_file() or not self.pythonlibs.is_dir():
+            Domoticz.Error("System Python, pythonlibs or local_monitor.py missing; see README.txt")
+            return
+        for kind in tuple(self.endpoints):
+            try:
+                self._create_devices(kind)
+            except Exception as exc:
+                Domoticz.Error("[%s] Device creation failed: %s" % (kind, exc))
+                self.endpoints.pop(kind)
+        if not self.endpoints:
+            return
+        Domoticz.Heartbeat(HEARTBEAT)
+        self.ready = True
+        Domoticz.Log("Samsung Local beta 4: %s; ON=%ds OFF=%ds; mode=%s" %
+                    (", ".join(self.endpoints), self.poll_on_sec, self.poll_off_sec,
+                     self.mode))
 
-    def _log_debug(self, msg):
-        if self.debug:
-            Domoticz.Debug(msg)
+    def _start_worker(self, kind, now):
+        proc = None
+        try:
+            env = os.environ.copy()
+            env.pop("PYTHONHOME", None)
+            env["PYTHONPATH"] = str(self.pythonlibs)
+            env["PYTHONNOUSERSITE"] = "1"
+            command = [str(self.python), "-u", str(self.worker), "--kind", kind,
+                       "--endpoint", self.endpoints[kind],
+                       "--on-interval", str(self.poll_on_sec),
+                       "--off-interval", str(self.poll_off_sec)]
+            if self.mode == "hybrid":
+                command.append("--observe")
+            if self.debug:
+                command.append("--debug")
+            proc = subprocess.Popen(command, cwd=str(self.root), env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, bufsize=0)
+            os.set_blocking(proc.stdout.fileno(), False)
+            self.workers[kind] = {"proc": proc, "seen": now, "buffer": b""}
+        except Exception as exc:
+            if proc is not None:
+                self._kill(proc)
+            self.restart_due[kind] = now + RESTART_DELAY
+            Domoticz.Error("[%s] Worker launch failed: %s" % (kind, exc))
 
     @staticmethod
-    def _norm_id(s):
-        s = (s or "").strip()
-        return "" if s.lower() == "none" else s
-
-    # ---------- Domoticz callbacks ----------
-    def onStart(self):
-        # Read parameters (safe + normalized)
-        self.base_url = (Parameters.get("Address", "") or "").strip().rstrip("/")
-        self.client_id = (Parameters.get("Mode2", "") or "").strip()
-        self.client_secret = (Parameters.get("Mode3", "") or "").strip()
-        self.device_id = self._norm_id(Parameters.get("Mode4", ""))
-        self.dryer_device_id = self._norm_id(Parameters.get("Mode6", ""))
-
-        # Debug switch
+    def _kill(proc):
         try:
-            self.debug = int(Parameters.get("Port", "0")) == 1
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=1)
         except Exception:
-            self.debug = False
-
-        Domoticz.Debugging(1 if self.debug else 0)
-
-        # Intervals
+            pass
         try:
-            self.poll_on_sec = max(10, int(Parameters.get("Mode1", "60")))
+            proc.stdout.close()
         except Exception:
-            self.poll_on_sec = 60
-        try:
-            self.poll_off_sec = max(10, int(Parameters.get("Mode5", "600")))
-        except Exception:
-            self.poll_off_sec = 600
+            pass
 
-        # ---- Parameter diagnostics (NO secrets!) ----
-        # This helps when Domoticz UI shows values but plugin receives empty strings.
-        Domoticz.Log(
-            "Param diag: AddressLen=%d Mode1=%s Mode5=%s ClientIdLen=%d SecretLen=%d WasherIdLen=%d DryerIdLen=%d"
-            % (
-                len(self.base_url or ""),
-                str(self.poll_on_sec),
-                str(self.poll_off_sec),
-                len(self.client_id or ""),
-                len(self.client_secret or ""),
-                len(self.device_id or ""),
-                len(self.dryer_device_id or ""),
-            )
-        )
-
-        if (not self.device_id) and (not self.dryer_device_id):
-            Domoticz.Error("No Washer or Dryer Device ID set (Mode4/Mode6 empty). Plugin will stay idle until configured.")
-
-        Domoticz.Log("Starting SmartThings Washer/Dryer Plugin...")
-        Domoticz.Log(
-            f"Base URL: {self.base_url or '(empty)'}, Washer Device ID: {self.device_id or '(disabled)'}, Dryer Device ID: {self.dryer_device_id or '(disabled)'}"
-        )
-        Domoticz.Log(f"Poll ON: {self.poll_on_sec}s, Poll OFF: {self.poll_off_sec}s, Heartbeat: {self.heartbeat_seconds}s")
-
-        # Token manager
-        plugin_dir = os.path.dirname(os.path.realpath(__file__))
-        self.token_manager = TokenManager(self.client_id, self.client_secret, plugin_dir, self.base_url, debug=self.debug)
-
-        if not self.token_manager.load_tokens():
-            Domoticz.Error("st_tokens.json is missing or invalid.")
+    def _update(self, ident, n, s):
+        unit = self._find(ident)
+        if unit is None:
             return
-        Domoticz.Log("Tokens loaded (if present).")
+        dev = Devices[unit]
+        if dev.sValue != s or (ident.endswith("_Power") and dev.nValue != n):
+            dev.Update(nValue=n, sValue=s)
+            Domoticz.Log("[Update] %s: %s" % (ident, s))
 
-        # Create Washer devices if enabled
-        if self.device_id:
-            if self._get_device_idx(WM_STATUS_ID) < 0:
-                Domoticz.Device(Unit=1, Name="Washer Status (ON/OFF)", Type=244, Subtype=73, Switchtype=0, DeviceID=WM_STATUS_ID).Create()
-            if self._get_device_idx(WM_JOBSTATE_ID) < 0:
-                Domoticz.Device(Unit=2, Name="Washing Cycle", TypeName="Text", DeviceID=WM_JOBSTATE_ID).Create()
-            if self._get_device_idx(WM_REMAINING_ID) < 0:
-                Domoticz.Device(Unit=3, Name="Washer Remaining Time (min)", TypeName="Text", DeviceID=WM_REMAINING_ID).Create()
-        else:
-            Domoticz.Log("Washer Device ID not set (Mode4 empty/None) -> Washer integration disabled.")
+    def _apply(self, kind, state):
+        power, job, remaining = state["power"], state["job"], state["remaining"]
+        if (power not in ("on", "off") or not isinstance(job, str) or not job
+                or type(remaining) is not int or remaining < 0):
+            raise ValueError("Invalid normalized snapshot")
+        if job in ("none", "finished") and remaining != 0:
+            raise ValueError("Invalid inactive duration")
+        ids = DEVICES[kind]
+        Domoticz.Log("[%s] Power=%s, Job=%s, Remaining=%d" %
+                    (kind.upper(), power, job, remaining))
+        # Publish time before JobState so the washer's dzVents start event can read it.
+        self._update(ids[0][1], int(power == "on"), "On" if power == "on" else "Off")
+        self._update(ids[2][1], remaining, "%d min" % remaining)
+        self._update(ids[1][1], 0, IDLE[kind] if job == "none" else job)
 
-        # Create Dryer devices if enabled
-        if self.dryer_device_id:
-            if self._get_device_idx(DR_STATUS_ID) < 0:
-                Domoticz.Device(Unit=4, Name="Dryer Status (ON/OFF)", Type=244, Subtype=73, Switchtype=0, DeviceID=DR_STATUS_ID).Create()
-            if self._get_device_idx(DR_JOBSTATE_ID) < 0:
-                Domoticz.Device(Unit=5, Name="Drying Cycle", TypeName="Text", DeviceID=DR_JOBSTATE_ID).Create()
-            if self._get_device_idx(DR_REMAINING_ID) < 0:
-                Domoticz.Device(Unit=6, Name="Dryer Remaining Time (min)", TypeName="Text", DeviceID=DR_REMAINING_ID).Create()
-        else:
-            Domoticz.Log("Dryer Device ID not set (Mode6 empty/None) -> Dryer integration disabled.")
+    def _handle_event(self, kind, event):
+        typ = event.get("type")
+        if typ == "snapshot":
+            self._apply(kind, event["state"])
+            if self.debug:
+                Domoticz.Log("[%s] Source=%s, DTLS port=%s" %
+                            (kind, event.get("source"), event.get("port")))
+                diag = event.get("diagnostics")
+                if diag is not None and diag != self.last_diagnostics.get(kind):
+                    self.last_diagnostics[kind] = diag
+                    Domoticz.Log("[%s] Diagnostics: %s" %
+                                (kind, json.dumps(diag, ensure_ascii=True)[:3000]))
+        elif typ in ("error", "fatal"):
+            Domoticz.Error("[%s] %s; retaining last valid status" %
+                           (kind, str(event.get("message", "Local monitor error"))[:500]))
+        elif typ == "info":
+            Domoticz.Log("[%s] %s" % (kind, str(event.get("message", ""))[:500]))
+        elif typ != "health":
+            raise ValueError("Invalid local monitor event")
 
-        Domoticz.Heartbeat(self.heartbeat_seconds)
-        Domoticz.Log(f"Heartbeat set to {self.heartbeat_seconds} seconds.")
-
-    def onStop(self):
-        Domoticz.Log("SmartThings Washer/Dryer Plugin stopped.")
+    def _collect(self, now):
+        for kind, worker in tuple(self.workers.items()):
+            proc = worker["proc"]
+            eof = False
+            try:
+                # A nonblocking pipe avoids running protocol code or waiting
+                # for a child on the Domoticz heartbeat thread.
+                remaining = MAX_BUFFER
+                while remaining:
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), min(remaining, 8192))
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        eof = True
+                        break
+                    remaining -= len(chunk)
+                    worker["buffer"] += chunk
+                    while b"\n" in worker["buffer"]:
+                        line, worker["buffer"] = worker["buffer"].split(b"\n", 1)
+                        event = json.loads(line.decode("utf-8"))
+                        self._handle_event(kind, event)
+                        worker["seen"] = now
+                    if len(worker["buffer"]) > MAX_BUFFER:
+                        raise ValueError("Local monitor JSON line too large")
+                if eof or proc.poll() is not None:
+                    raise RuntimeError("Local monitor stopped")
+                if now - worker["seen"] >= WORKER_TIMEOUT:
+                    raise TimeoutError("Local monitor watchdog expired")
+            except Exception as exc:
+                self.workers.pop(kind, None)
+                self._kill(proc)
+                self.restart_due[kind] = now + RESTART_DELAY
+                Domoticz.Error("[%s] %s; retaining last valid status, restarting monitor" %
+                               (kind, exc))
 
     def onHeartbeat(self):
-        self.counter_seconds += self.heartbeat_seconds
-
-        if (not self.device_id) and (not self.dryer_device_id):
+        if not self.ready:
             return
+        now = time.monotonic()
+        self._collect(now)
+        for kind in self.endpoints:
+            if kind not in self.workers and now >= self.restart_due.get(kind, 0):
+                self._start_worker(kind, now)
 
-        # Decide ON/OFF based on configured devices only
-        is_on = False
-
-        # Washer ON?
-        if self.device_id:
-            idx_status = self._get_device_idx(WM_STATUS_ID)
-            if idx_status >= 0:
-                try:
-                    is_on = (Devices[idx_status].nValue == 1)
-                except Exception:
-                    is_on = False
-
-        # Dryer ON?
-        if (not is_on) and self.dryer_device_id:
-            idx_dryer = self._get_device_idx(DR_STATUS_ID)
-            if idx_dryer >= 0:
-                try:
-                    is_on = (Devices[idx_dryer].nValue == 1)
-                except Exception:
-                    is_on = False
-
-        target = self.poll_on_sec if is_on else self.poll_off_sec
-        if self.counter_seconds < target:
-            return
-
-        self.counter_seconds = 0
-        Domoticz.Log(f"Starting SmartThings query (is_on={is_on})...")
-        self._query_and_process()
-
-    # ---------- API Request and Processing ----------
-    def _query_and_process(self):
-        # If nothing configured, do nothing
-        if (not self.device_id) and (not self.dryer_device_id):
-            return
-
-        token = self.token_manager.get_access_token() if self.token_manager else None
-        if not token:
-            if not self.token_manager or not self.token_manager.refresh_access_token():
-                Domoticz.Error("Token refresh failed.")
-                return
-            token = self.token_manager.get_access_token()
-
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-
-        # Washer
-        if self.device_id:
-            url = f"{self.base_url}/v1/devices/{self.device_id}/status"
-            self._fetch_and_process(url, kind="washer")
-
-        # Dryer
-        if self.dryer_device_id:
-            url = f"{self.base_url}/v1/devices/{self.dryer_device_id}/status"
-            self._fetch_and_process(url, kind="dryer")
-
-    def _fetch_and_process(self, url, kind):
-        try:
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token_manager.get_access_token()}", "Accept": "application/json"}, method="GET")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                code = resp.getcode()
-                body = resp.read().decode("utf-8")
-
-            truncated = body if len(body) < 4000 else (body[:4000] + "...(truncated)")
-            self._log_debug(f"[API RAW] GET {url} -> HTTP {code}. Payload (truncated): {truncated}")
-
-            if code == 200:
-                parsed = json.loads(body)
-                if kind == "washer":
-                    self._update_washer_devices_from_api_data(parsed)
-                else:
-                    self._update_dryer_devices_from_api_data(parsed)
-            elif code == 401:
-                Domoticz.Error(f"401 Unauthorized ({kind}) – token refresh required.")
-                if self.token_manager.refresh_access_token():
-                    Domoticz.Log("Token refreshed, will retry on next poll.")
-            else:
-                Domoticz.Error(f"[Plugin] HTTP {code} error ({kind}).")
-        except Exception as e:
-            Domoticz.Error(f"{kind.capitalize()} request failed: {e}")
-
-    # ---------- Data extraction ----------
-    def _update_washer_devices_from_api_data(self, data):
-        try:
-            comp = data.get("components", {}).get("main", {})
-            power_value = comp.get("switch", {}).get("switch", {}).get("value")
-            job_value = comp.get("samsungce.washerOperatingState", {}).get("washerJobState", {}).get("value")
-            remaining = comp.get("samsungce.washerOperatingState", {}).get("remainingTime", {}).get("value")
-
-            Domoticz.Log(f"[WASHER] Power={repr(power_value)}, Job={repr(job_value)}, Remaining={repr(remaining)}")
-
-            # Power
-            idx_power = self._get_device_idx(WM_STATUS_ID)
-            is_on = str(power_value).lower() == "on"
-            if idx_power >= 0:
-                nValue = 1 if is_on else 0
-                sValue = "On" if is_on else "Off"
-                if Devices[idx_power].nValue != nValue:
-                    Devices[idx_power].Update(nValue=nValue, sValue=sValue)
-
-            # Job
-            idx_job = self._get_device_idx(WM_JOBSTATE_ID)
-            if job_value is None:
-                job_text = "Unknown"
-            elif job_value == "none":
-                job_text = "No active wash"
-            else:
-                job_text = str(job_value)
-
-            if idx_job >= 0 and Devices[idx_job].sValue != job_text:
-                Devices[idx_job].Update(nValue=0, sValue=job_text)
-
-            # Remaining (0 min when job is none)
-            idx_rem = self._get_device_idx(WM_REMAINING_ID)
-            active = (job_value not in (None, "none"))
-            if not active:
-                remaining_n = 0
-                remaining_text = "0 min"
-            else:
-                try:
-                    remaining_n = int(float(remaining)) if remaining is not None else 0
-                    remaining_text = f"{remaining_n} min"
-                except Exception:
-                    remaining_n = 0
-                    remaining_text = "0 min"
-
-            if idx_rem >= 0 and Devices[idx_rem].sValue != remaining_text:
-                Devices[idx_rem].Update(nValue=remaining_n, sValue=remaining_text)
-
-        except Exception as e:
-            Domoticz.Error(f"[Plugin] Washer processing error: {e}")
-
-    def _update_dryer_devices_from_api_data(self, data):
-        try:
-            comp = data.get("components", {}).get("main", {})
-            power_value = comp.get("switch", {}).get("switch", {}).get("value")
-            job_value = comp.get("samsungce.dryerOperatingState", {}).get("dryerJobState", {}).get("value")
-            remaining = comp.get("samsungce.dryerOperatingState", {}).get("remainingTime", {}).get("value")
-
-            Domoticz.Log(f"[DRYER] Power={repr(power_value)}, Job={repr(job_value)}, Remaining={repr(remaining)}")
-
-            # Power
-            idx_power = self._get_device_idx(DR_STATUS_ID)
-            is_on = str(power_value).lower() == "on"
-            if idx_power >= 0:
-                nValue = 1 if is_on else 0
-                sValue = "On" if is_on else "Off"
-                if Devices[idx_power].nValue != nValue:
-                    Devices[idx_power].Update(nValue=nValue, sValue=sValue)
-
-            # Job
-            idx_job = self._get_device_idx(DR_JOBSTATE_ID)
-            if job_value is None:
-                job_text = "Unknown"
-            elif job_value == "none":
-                job_text = "No active dry"
-            else:
-                job_text = str(job_value)
-
-            if idx_job >= 0 and Devices[idx_job].sValue != job_text:
-                Devices[idx_job].Update(nValue=0, sValue=job_text)
-
-            # Remaining (0 min when job is none)
-            idx_rem = self._get_device_idx(DR_REMAINING_ID)
-            active = (job_value not in (None, "none"))
-            if not active:
-                remaining_n = 0
-                remaining_text = "0 min"
-            else:
-                try:
-                    remaining_n = int(float(remaining)) if remaining is not None else 0
-                    remaining_text = f"{remaining_n} min"
-                except Exception:
-                    remaining_n = 0
-                    remaining_text = "0 min"
-
-            if idx_rem >= 0 and Devices[idx_rem].sValue != remaining_text:
-                Devices[idx_rem].Update(nValue=remaining_n, sValue=remaining_text)
-
-        except Exception as e:
-            Domoticz.Error(f"[Plugin] Dryer processing error: {e}")
+    def onStop(self):
+        self.ready = False
+        for worker in self.workers.values():
+            proc = worker["proc"]
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
+        deadline = time.monotonic() + 5.0
+        for worker in self.workers.values():
+            proc = worker["proc"]
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                pass
+            self._kill(proc)
+        self.workers.clear()
+        Domoticz.Log("Samsung Local stopped.")
 
 
 _plugin = SmartThingsWMPlugin()
@@ -384,4 +318,5 @@ def onHeartbeat():
 
 
 def onCommand(Unit, Command, Level, Hue):
+    # Read-only, identical to v4.1 behavior.
     return

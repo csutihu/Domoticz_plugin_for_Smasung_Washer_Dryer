@@ -1,0 +1,2 @@
+smartthings-local==0.1.29
+cbor2>=5.6,<7
